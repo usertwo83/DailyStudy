@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""
+snake_ai.py
+
+AI-controlled Snake game using Pygame.
+Strategy:
+ - Try to find A* path from head to food avoiding the body (but allowing tail cell because it moves).
+ - If no path found, evaluate the four possible moves and pick the one that leads to the largest reachable area (flood fill).
+ - If still no move, pick any non-colliding move; else game over.
+
+Usage:
+    pip install pygame
+    python3 snake_ai.py
+"""
+
+import pygame
+import random
+from collections import deque
+import heapq
+import sys
+
+# GAME CONFIG
+CELL_SIZE = 20
+GRID_WIDTH = 25
+GRID_HEIGHT = 25
+WINDOW_WIDTH = CELL_SIZE * GRID_WIDTH
+WINDOW_HEIGHT = CELL_SIZE * GRID_HEIGHT
+FPS = 12  # base speed; increases as snake eats
+
+# COLORS
+COLOR_BG = (10, 10, 10)
+COLOR_GRID = (30, 30, 30)
+COLOR_SNAKE = (50, 200, 50)
+COLOR_HEAD = (20, 255, 20)
+COLOR_FOOD = (200, 50, 50)
+COLOR_TEXT = (220, 220, 220)
+
+# Directions
+DIRS = {
+    "UP": (0, -1),
+    "DOWN": (0, 1),
+    "LEFT": (-1, 0),
+    "RIGHT": (1, 0),
+}
+DIR_VECTORS = list(DIRS.values())
+
+def add(a, b):
+    return (a[0] + b[0], a[1] + b[1])
+
+def in_bounds(pos):
+    x, y = pos
+    return 0 <= x < GRID_WIDTH and 0 <= y < GRID_HEIGHT
+
+def manhattan(a, b):
+    return abs(a[0] - b[0]) + abs(a[1] - b[1])
+
+def astar(start, goal, obstacles, allow_tail=None):
+    """
+    A* search on grid from start to goal.
+    obstacles: set of positions to avoid
+    allow_tail: position to treat as walkable (used because tail will move)
+    Returns list of positions from start to goal (inclusive) or None if no path.
+    """
+    open_heap = []
+    heapq.heappush(open_heap, (0 + manhattan(start, goal), 0, start))
+    came_from = {}
+    gscore = {start: 0}
+    visited = set()
+
+    while open_heap:
+        _, g, current = heapq.heappop(open_heap)
+        if current in visited:
+            continue
+        visited.add(current)
+        if current == goal:
+            # reconstruct
+            path = [current]
+            while path[-1] != start:
+                path.append(came_from[path[-1]])
+            path.reverse()
+            return path
+
+        for d in DIR_VECTORS:
+            nxt = (current[0] + d[0], current[1] + d[1])
+            if not in_bounds(nxt):
+                continue
+            if nxt in obstacles and nxt != allow_tail:
+                continue
+            tentative_g = g + 1
+            if tentative_g < gscore.get(nxt, 1e9):
+                gscore[nxt] = tentative_g
+                priority = tentative_g + manhattan(nxt, goal)
+                heapq.heappush(open_heap, (priority, tentative_g, nxt))
+                came_from[nxt] = current
+    return None
+
+def flood_fill_count(start, obstacles):
+    """
+    Count reachable cells from start (including start) avoiding obstacles.
+    Simple BFS.
+    """
+    q = deque([start])
+    seen = {start}
+    cnt = 0
+    while q:
+        cur = q.popleft()
+        cnt += 1
+        for d in DIR_VECTORS:
+            nxt = (cur[0] + d[0], cur[1] + d[1])
+            if not in_bounds(nxt):
+                continue
+            if nxt in obstacles or nxt in seen:
+                continue
+            seen.add(nxt)
+            q.append(nxt)
+    return cnt
+
+class SnakeAI:
+    def __init__(self, grid_w, grid_h):
+        self.grid_w = grid_w
+        self.grid_h = grid_h
+        self.reset()
+
+    def reset(self):
+        mid = (self.grid_w // 2, self.grid_h // 2)
+        # initial snake: length 3 to the left
+        self.snake = deque([ (mid[0]+i, mid[1]) for i in range(0, -3, -1) ])  # head is leftmost
+        self.direction = DIRS["RIGHT"]
+        self.place_food()
+        self.score = 0
+        self.alive = True
+
+    def place_food(self):
+        occupied = set(self.snake)
+        free = [ (x, y) for x in range(self.grid_w) for y in range(self.grid_h) if (x,y) not in occupied ]
+        if not free:
+            self.food = None
+            return
+        self.food = random.choice(free)
+
+    def step(self):
+        if not self.alive:
+            return
+        head = self.snake[0]
+        # compute obstacles: all snake body positions except the tail (because it will move) OR keep tail if we would grow
+        growing = (add(head, self.direction) == self.food)
+        if growing:
+            obstacles = set(self.snake)  # tail stays because we'll grow
+            allow_tail = None
+        else:
+            # tail will vacate; allow stepping into tail position
+            tail = self.snake[-1]
+            obstacles = set(self.snake)
+            allow_tail = tail
+
+        # Try A* to food
+        path = None
+        if self.food is not None:
+            path = astar(head, self.food, obstacles, allow_tail=allow_tail)
+        if path and len(path) >= 2:
+            next_cell = path[1]
+            self.direction = (next_cell[0] - head[0], next_cell[1] - head[1])
+        else:
+            # No path to food: evaluate safe moves by reachable space
+            best_move = None
+            best_score = -1
+            for d in DIR_VECTORS:
+                nxt = add(head, d)
+                if not in_bounds(nxt):
+                    continue
+                # moving into tail is allowed if not growing
+                if nxt in obstacles and nxt != allow_tail:
+                    continue
+                # simulate new obstacles after moving into nxt
+                if growing:
+                    new_body = set(self.snake)
+                    new_body.add(nxt)
+                else:
+                    new_body = set(self.snake)
+                    tail_pos = self.snake[-1]
+                    new_body.remove(tail_pos)
+                    new_body.add(nxt)
+                # count reachable cells from nxt
+                cnt = flood_fill_count(nxt, new_body)
+                # tie-breaker: prefer closer to food if possible
+                if self.food is not None:
+                    cnt += (self.grid_w + self.grid_h) - manhattan(nxt, self.food) * 0.01
+                if cnt > best_score:
+                    best_score = cnt
+                    best_move = d
+            if best_move is not None:
+                self.direction = best_move
+            else:
+                # No safe moves -> game over
+                self.alive = False
+                return
+
+        # move snake
+        new_head = add(self.snake[0], self.direction)
+        if not in_bounds(new_head):
+            self.alive = False
+            return
+        # collision check with body (note: tail might be vacated; we already accounted for tail in selection)
+        if new_head in self.snake and new_head != self.snake[-1]:
+            self.alive = False
+            return
+        self.snake.appendleft(new_head)
+        if self.food is not None and new_head == self.food:
+            # eat
+            self.score += 1
+            self.place_food()
+        else:
+            # move without growing
+            self.snake.pop()
+
+def draw_grid(surface):
+    for x in range(0, WINDOW_WIDTH, CELL_SIZE):
+        pygame.draw.line(surface, COLOR_GRID, (x, 0), (x, WINDOW_HEIGHT))
+    for y in range(0, WINDOW_HEIGHT, CELL_SIZE):
+        pygame.draw.line(surface, COLOR_GRID, (0, y), (WINDOW_WIDTH, y))
+
+def draw_cell(surface, pos, color):
+    x, y = pos
+    rect = pygame.Rect(x*CELL_SIZE+1, y*CELL_SIZE+1, CELL_SIZE-2, CELL_SIZE-2)
+    pygame.draw.rect(surface, color, rect)
+
+def main():
+    pygame.init()
+    screen = pygame.display.set_mode((WINDOW_WIDTH, WINDOW_HEIGHT))
+    pygame.display.set_caption("AI Snake (A* + flood-fill fallback)")
+    clock = pygame.time.Clock()
+    font = pygame.font.SysFont("consolas", 18)
+
+    ai = SnakeAI(GRID_WIDTH, GRID_HEIGHT)
+
+    base_fps = FPS
+
+    running = True
+    paused = False
+    while running:
+        # events
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                running = False
+            elif event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_r:
+                    ai.reset()
+                    base_fps = FPS
+                    paused = False
+                elif event.key == pygame.K_SPACE:
+                    paused = not paused
+                elif event.key == pygame.K_ESCAPE:
+                    running = False
+
+        if not paused and ai.alive:
+            ai.step()
+            # increase speed slightly as score grows
+            current_fps = base_fps + ai.score // 3
+        else:
+            current_fps = base_fps
+
+        # draw
+        screen.fill(COLOR_BG)
+        draw_grid(screen)
+
+        # food
+        if ai.food:
+            draw_cell(screen, ai.food, COLOR_FOOD)
+
+        # snake
+        if ai.snake:
+            for i, p in enumerate(ai.snake):
+                color = COLOR_HEAD if i == 0 else COLOR_SNAKE
+                draw_cell(screen, p, color)
+
+        # HUD
+        if ai.alive:
+            status = f"Score: {ai.score}  FPS: {current_fps}  Press R to restart, SPACE to pause"
+        else:
+            status = f"GAME OVER - Score: {ai.score}  Press R to restart"
+        text_surf = font.render(status, True, COLOR_TEXT)
+        screen.blit(text_surf, (8, WINDOW_HEIGHT - 24))
+
+        pygame.display.flip()
+        clock.tick(current_fps)
+
+    pygame.quit()
+    sys.exit()
+
+if __name__ == "__main__":
+    main()
